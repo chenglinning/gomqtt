@@ -1,24 +1,23 @@
 package mqttp
 
 import (
-	"github.com/wonderivan/logger"
-	"encoding/binary"
+	"log/slog"
 	"regexp"
 	"unicode/utf8"
 	"bytes"
-	"io"
 	"fmt"
+	"uuid"
 )
 
 var clientIDRegexp *regexp.Regexp
 
 func init() {
-//	clientIDRegexp = regexp.MustCompile(`^[0-9a-zA-Z \-_,.|/]*$`)
-	clientIDRegexp = regexp.MustCompile(`^[0-9a-zA-Z\-]*$`)
+	clientIDRegexp = regexp.MustCompile(`^[0-9a-zA-Z \-_,.|/]*$`)
+//	clientIDRegexp = regexp.MustCompile(`^[0-9a-zA-Z\-]*$`)
 }
 
 type Connect struct {
-	header
+	Header
 	client_id     string
 	username      string
 	password      string
@@ -26,19 +25,28 @@ type Connect struct {
 	flags         byte
 	will_topic    string
 	will_message  []byte
+	assigned_id bool
 }
 
 var _ Packet = (*Connect)(nil)
 
-func NewConnect() *Connect {
-	p := &Connect{}
+func NewConnect(version byte) *Connect {
+	p := &Connect{Header: Header{version: version, ptype:CONNECT}}
+	p.ParseFlags(CONNECT.DefaultFlags())
 	p.ResetProps()
 	p.ResetWillProps()
 	return p
 }
 
+func (this *Connect) ConnFlags() uint8 {
+	return this.flags
+}
 func (this *Connect) IsClean() bool {
 	return (this.flags & maskConnFlagClean) != 0
+}
+
+func (this *Connect) IsAssignedID() bool {
+	return this.assigned_id
 }
 
 func (this *Connect) SetClean(v bool) {
@@ -61,12 +69,24 @@ func (this *Connect) ClientID() string {
 	return this.client_id
 }
 
+func (this *Connect) Password() string {
+	return this.password
+}
+
 func (this *Connect) SetClientID(v string) error {
 	if !this.validClientID(v) {
 		return ErrInvalid
 	}
 	this.client_id = v
 	return nil
+}
+
+func (this *Connect) WillTopic() string {
+	return this.will_topic
+}
+
+func (this *Connect) WillMessage() []byte {
+	return this.will_message
 }
 
 // ResetWill reset will state of message
@@ -89,7 +109,7 @@ func (this *Connect) SetCredentials(username string, password string) error {
 	this.flags &= ^maskConnFlagPassword
 
 	// MQTT 3.1.1 does not allow password without user name
-	if (len(username) == 0 && len(password) != 0) && this.GetVersion() < MQTTV50 {
+	if (len(username) == 0 && len(password) != 0) && this.GetVersion() < MQTT50 {
 		return ErrInvalidArgs
 	}
 
@@ -120,7 +140,7 @@ func (this *Connect) willFlag() bool {
 // willQos returns the two bits that specify the QoS level to be used when publishing
 // the Will Message.
 func (this *Connect) willQos() byte {
-	return (this.flags & maskConnFlagWillQos) >> 3)
+	return (this.flags & maskConnFlagWillQos) >> 3
 }
 
 // willRetain returns the bit specifies if the Will Message is to be Retained when it
@@ -153,67 +173,67 @@ func (this *Connect) Unpack(rdata []byte) error {
 	// protocol name "MQTT"	
 	utf8bytes, err := ReadUTF8String(r)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error parsing protocol name: %s", err))
+		slog.Error(fmt.Sprintf("Error parsing protocol name: %s", err))
 		return CodeUnspecifiedError
 	}
 	if string(utf8bytes) != "MQTT" {
-		logger.Error(fmt.Sprintf("Invalid protocol name: 0x%s", utf8bytes))
+		slog.Error(fmt.Sprintf("Invalid protocol name: 0x%s", utf8bytes))
 		return CodeUnsupportedProtocol
 	}
 	// protocol level (4 || 5)
 	proto_version, err := ReadByte(r)
 	if err != nil {
-		logger.Error("Error parsing protocol version")
+		slog.Error("Error parsing protocol version")
 		return CodeMalformedPacket
 	}
 	if proto_version == MQTT311 || proto_version == MQTT50 {
 		this.SetVersion(proto_version)
 	} else {
-		logger.Error(fmt.Sprintf("Invalid protocol version: 0x%02X", proto_version))
+		slog.Error(fmt.Sprintf("Invalid protocol version: 0x%02X", proto_version))
 		return CodeUnsupportedProtocol
 	}
 
 	// connect flags
 	flags, err := ReadByte(r)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error parsing connect flags: %s", err))
+		slog.Error(fmt.Sprintf("Error parsing connect flags: %s", err))
 		return CodeUnspecifiedError
 	}
 	if flags & maskConnFlagReserved > 0 {
-		logger.Error(fmt.Sprintf("Invalid connect flags: 0x%02X", flags))
+		slog.Error(fmt.Sprintf("Invalid connect flags: 0x%02X", flags))
 		return CodeMalformedPacket
 	}
 	this.flags = flags
 
 	// Verify the validity of the flags
     if this.willFlag() {
-		if this.willQos() > QoS2 {
-			logger.Error(fmt.Sprintf("Invalid will qos: 0x%02X", this.willQos()))
+		if this.willQos() > byte(QoS2) {
+			slog.Error(fmt.Sprintf("Invalid will qos: 0x%02X", this.willQos()))
 			return CodeMalformedPacket
 		}
-	} else if this.willQos > QoS0 {
-		logger.Error(fmt.Sprintf("Invalid will qos: 0x%02X", this.willQos()))
+	} else if this.willQos() > byte(QoS0) {
+		slog.Error(fmt.Sprintf("Invalid will qos: 0x%02X", this.willQos()))
 		return CodeMalformedPacket
 	}
 
 	// keep alive interval
 	keep_alive, err := ReadUint16(r)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error parsing keep alive interval: %s", err))
+		slog.Error(fmt.Sprintf("Error parsing keep alive interval: %s", err))
 		return CodeUnspecifiedError
 	}
 	this.SetKeepAlive(keep_alive)
     
 	if proto_version == MQTT311 {
 		if !this.usernameFlag() && this.passwordFlag() {
-			logger.Error(fmt.Sprintf("Invalid connect flags: 0x%02X", this.flags))
+			slog.Error(fmt.Sprintf("Invalid connect flags: 0x%02X", this.flags))
 			return CodeMalformedPacket
 		}
 	} else { // MQTT 5.0
 		// reading properties
-		err = this.ReadProps(r io.Reader)
+		err = this.ReadProps(r)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Failed reading properties: %s", err))
+			slog.Error(fmt.Sprintf("Failed reading properties: %s", err))
 			return CodeMalformedPacket
 		}
 	}
@@ -221,20 +241,25 @@ func (this *Connect) Unpack(rdata []byte) error {
 	// MQTT3.1.1 5.0  reading client id
 	client_id, err := ReadUTF8String(r)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Failed reading client id: %s", err))
+		slog.Error(fmt.Sprintf("Failed reading client id: %s", err))
 		return CodeMalformedPacket
 	}
-	if !clientIDRegexp.MatchString(client_id) || len(client_id) == 0 {
-		logger.Error(fmt.Sprintf("Invalic client id: %s", client_id))
+
+	if len(client_id) == 0 {
+		this.assigned_id = true
+		this.client_id = uuid.NewV7().String()
+	} else if clientIDRegexp.MatchString(client_id) {
+		this.client_id = client_id
+	} else {
+		slog.Error(fmt.Sprintf("Invalic client id: %s", client_id))
 		return CodeInvalidClientID
 	}
-	this. client_id = client_id
 
 	// MQTT 5.0 reading will properties
 	if this.willFlag() && proto_version == MQTT50 {
-		err = this.ReadWillProps(r io.Reader)
+		err = this.ReadWillProps(r)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Failed reading will properties: %s", err))
+			slog.Error(fmt.Sprintf("Failed reading will properties: %s", err))
 			return CodeMalformedPacket
 		}
 	}
@@ -244,21 +269,21 @@ func (this *Connect) Unpack(rdata []byte) error {
 		// reading will topic
 		will_topic, err := ReadUTF8String(r)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Failed reading will topic: %s", err))
+			slog.Error(fmt.Sprintf("Failed reading will topic: %s", err))
 			return CodeMalformedPacket
 		}
 
 		// verify will topic
 		if !TopicPublishRegexp.MatchString(will_topic) {
-			logger.Error(fmt.Sprintf("Invalic will topic: %s", will_topic))
+			slog.Error(fmt.Sprintf("Invalic will topic: %s", will_topic))
 			return CodeMalformedPacket
 		}
-		this.will_topic = will_topic
+		this.will_topic = string(will_topic)
 
 		// reading will paload
-		payload, err : = ReadBinaryData(r)
+		payload, err := ReadBinaryData(r)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Failed reading will payload: %s", err))
+			slog.Error(fmt.Sprintf("Failed reading will payload: %s", err))
 			return CodeMalformedPacket
 		}		
 		this.will_message = payload
@@ -268,24 +293,25 @@ func (this *Connect) Unpack(rdata []byte) error {
 	if this.usernameFlag() {
 		uname, err := ReadUTF8String(r)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Failed reading username: %s", err))
+			slog.Error(fmt.Sprintf("Failed reading username: %s", err))
 			return CodeMalformedPacket
 		}
-		this.username = uname
+		this.username = string(uname)
 	}
 
 	// reading password
 	if this.passwordFlag() {
 		password, err := ReadUTF8String(r)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Failed reading password: %s", err))
+			slog.Error(fmt.Sprintf("Failed reading password: %s", err))
 			return CodeMalformedPacket
 		}
-		this.password = password
+		this.password = string(password)
 	}
 
 	// authenticate usrname / password
 	// DTB
+	return err
 }
 
 func (this *Connect) Pack() ([]byte, error) {
@@ -294,29 +320,29 @@ func (this *Connect) Pack() ([]byte, error) {
 	
 	// Variable Header:
 	// protocol name "MQTT"
-	err = WriteString(buff, PRONAME)
+	err := WriteString(buff, PRONAME)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error encoding protocol name: %s", err))
+		slog.Error(fmt.Sprintf("Error encoding protocol name: %s", err))
 		return nil, err
 	}
 
 	// protocol level
 	err = WriteByte(buff, this.GetVersion())
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error encoding protoco level: %s", err))
+		slog.Error(fmt.Sprintf("Error encoding protoco level: %s", err))
 		return nil, err
 	}
 	// connect flags
 	err = WriteByte(buff, this.flags)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error encoding connect flags: %s", err))
+		slog.Error(fmt.Sprintf("Error encoding connect flags: %s", err))
 		return nil, err
 	}
 
 	// keep alive interval
 	err = WriteUint16(buff, this.keep_alive)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error encoding connect flags: %s", err))
+		slog.Error(fmt.Sprintf("Error encoding connect flags: %s", err))
 		return nil, err
 	}
 
@@ -328,7 +354,7 @@ func (this *Connect) Pack() ([]byte, error) {
 		plen := len(ppbytes)
 		err = WriteUvarint(buff, uint32(plen))
 		if err != nil {
-			logger.Error(fmt.Sprintf("Error encoding property length: %s", err))
+			slog.Error(fmt.Sprintf("Error encoding property length: %s", err))
 			return nil, err
 		}
 
@@ -336,7 +362,7 @@ func (this *Connect) Pack() ([]byte, error) {
 		if plen>0 {
 			_, err = buff.Write(ppbytes)
 			if err != nil {
-				logger.Error(fmt.Sprintf("Error encoding property: %s", err))
+				slog.Error(fmt.Sprintf("Error encoding property: %s", err))
 				return nil, err
 			}
 		}
@@ -346,24 +372,24 @@ func (this *Connect) Pack() ([]byte, error) {
 	//   clientid
 	err = WriteString(buff, this.client_id)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error encoding clientid: %s", err))
+		slog.Error(fmt.Sprintf("Error encoding clientid: %s", err))
 		return nil, err
 	}
 	if this.willFlag() {
 		// will property 
 		if this.GetVersion()==MQTT50 {
 			wpbytes := this.willpropset.PackProps(this.GetType())
-			wplen := len(willppbytes)
+			wplen := len(wpbytes)
 			// encoding will propertiy len
 			err = WriteUvarint(buff, uint32(wplen))
 			if err != nil {
-				logger.Error(fmt.Sprintf("Error encoding will propertiy length: %s", err))
+				slog.Error(fmt.Sprintf("Error encoding will propertiy length: %s", err))
 				return nil, err
 			}
 			if wplen>0 {
 				_, err = buff.Write(wpbytes)
 				if err != nil {
-					logger.Error(fmt.Sprintf("Error encoding will property: %s", err))
+					slog.Error(fmt.Sprintf("Error encoding will property: %s", err))
 					return nil, err
 				}
 			}
@@ -372,14 +398,14 @@ func (this *Connect) Pack() ([]byte, error) {
 		// will topic
 		err = WriteString(buff, this.will_topic)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Error encoding will topic: %s", err))
+			slog.Error(fmt.Sprintf("Error encoding will topic: %s", err))
 			return nil, err
 		}
 
 		// will payload
 		err = WriteBinaryData(buff, this.will_message)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Error encoding will message: %s", err))
+			slog.Error(fmt.Sprintf("Error encoding will message: %s", err))
 			return nil, err
 		}
 	}
@@ -387,7 +413,7 @@ func (this *Connect) Pack() ([]byte, error) {
 	if this.usernameFlag() {
 		err = WriteString(buff, this.username)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Error encoding username: %s", err))
+			slog.Error(fmt.Sprintf("Error encoding username: %s", err))
 			return nil, err
 		}
 	}
@@ -395,7 +421,7 @@ func (this *Connect) Pack() ([]byte, error) {
 	if this.passwordFlag() {
 		err = WriteString(buff, this.password)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Error encoding password: %s", err))
+			slog.Error(fmt.Sprintf("Error encoding password: %s", err))
 			return nil, err
 		}
 	}

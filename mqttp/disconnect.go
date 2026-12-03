@@ -1,34 +1,44 @@
 package mqttp
 
 import (
-	"github.com/wonderivan/logger"
-	"encoding/binary"
-	"regexp"
-	"unicode/utf8"
+	"log/slog"
 	"bytes"
-	"io"
 	"fmt"
 )
 
 type Disconnect struct {
-	header
+	Header
 	rcode	     ReasonCode
 }
 
-var _ Packet = (*Disconnnect)(nil)
+var _ Packet = (*Disconnect)(nil)
 
-func NewDisconnect() *Disconnect {
-	p := &Disconnect{}
+func NewDisconnect(version byte) *Disconnect {
+	p := &Disconnect{Header: Header{version: version, ptype:DISCONNECT}}
 	p.ResetProps()
 	return p
 }
 
+func (this *Disconnect) SetReasonCode(rcode ReasonCode) {
+	this.rcode = rcode
+}
+
+func (this *Disconnect) GetReasonCode() ReasonCode {
+	return this.rcode 
+}
+
 func (this *Disconnect) Unpack(rdata []byte) error {
+	if len(rdata)==0 {
+		return nil
+	} else if this.GetVersion()==MQTT311 {
+		slog.Error("Error parsing disconnect error: version(4) and data len > 0")
+		return ErrMalformedStream
+	}
 	r := bytes.NewBuffer(rdata)
 	// reason code
 	rcode, err := ReadByte(r)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error parsing connack reason code: %s", err))
+		slog.Error(fmt.Sprintf("Error parsing disconnect reason code: %s", err))
 		return ErrMalformedStream
 	}
 
@@ -36,15 +46,15 @@ func (this *Disconnect) Unpack(rdata []byte) error {
 	if reason_code.IsValidForType(DISCONNECT) {
 		this.rcode = reason_code
 	} else {
-		logger.Error(fmt.Sprintf("Invalid connack reason code: 0x%02X", rcode))
+		slog.Error(fmt.Sprintf("Invalid connack reason code: 0x%02X", rcode))
 		return ErrMalformedStream
 	}
 
-	if this.GetVersion == MQTT50 {
+	if this.GetVersion() == MQTT50 {
 		// property
-		err = this.ReadProps(r io.Reader)
+		err = this.ReadProps(r)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Failed reading properties: %s", err))
+			slog.Error(fmt.Sprintf("Failed reading properties: %s", err))
 			return ErrMalformedStream
 		}
 	}
@@ -55,9 +65,9 @@ func (this *Disconnect) Unpack(rdata []byte) error {
 func (this *Disconnect) Pack() ([]byte, error) {
 	buff := bytes.NewBuffer([]byte{})
 	// reason code
-	err = WriteByte(buff, this.rcode.Value())
+	err := WriteByte(buff, this.rcode.Value())
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error encoding reason code: %s", err))
+		slog.Error(fmt.Sprintf("Error encoding reason code: %s", err))
 		return nil, err
 	}
 	// property
@@ -67,14 +77,14 @@ func (this *Disconnect) Pack() ([]byte, error) {
 		plen := len(ppbytes)
 		err = WriteUvarint(buff, uint32(plen))
 		if err != nil {
-			logger.Error(fmt.Sprintf("Error encoding property length: %s", err))
+			slog.Error(fmt.Sprintf("Error encoding property length: %s", err))
 			return nil, err
 		}
 		// property content
 		if plen>0 {
 			_, err = buff.Write(ppbytes)
 			if err != nil {
-				logger.Error(fmt.Sprintf("Error encoding property: %s", err))
+				slog.Error(fmt.Sprintf("Error encoding property: %s", err))
 				return nil, err
 			}
 		}

@@ -1,25 +1,22 @@
 package mqttp
 
 import (
-	"github.com/wonderivan/logger"
-	"encoding/binary"
-	"regexp"
-	"unicode/utf8"
+	"log/slog"
 	"bytes"
-	"io"
 	"fmt"
 )
 
 type ConnAck struct {
-	header
+	Header
 	flags        byte
 	rcode	     ReasonCode
 }
 
 var _ Packet = (*ConnAck)(nil)
 
-func NewConnAck() *ConnAck {
-	p := &ConnAck{}
+func NewConnAck(flags byte, rcode ReasonCode, version byte) *ConnAck {
+	p := &ConnAck{Header: Header{version: version, ptype:CONNACK}, flags:flags, rcode:rcode}
+	p.ParseFlags(CONNACK.DefaultFlags())
 	p.ResetProps()
 	return p
 }
@@ -41,11 +38,11 @@ func (this *ConnAck) Unpack(rdata []byte) error {
 	// connack flags
 	flags, err := ReadByte(r)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error parsing connack flags: %s", err))
+		slog.Error(fmt.Sprintf("Error parsing connack flags: %s", err))
 		return ErrMalformedStream
 	}
 	if flags!=0 && flags!=1 {
-		logger.Error(fmt.Sprintf("Invalid connack flags: 0x%02X", flags))
+		slog.Error(fmt.Sprintf("Invalid connack flags: 0x%02X", flags))
 		return ErrMalformedStream
 	}
 	this.flags = flags
@@ -53,7 +50,7 @@ func (this *ConnAck) Unpack(rdata []byte) error {
 	// reason code
 	rcode, err := ReadByte(r)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error parsing connack reason code: %s", err))
+		slog.Error(fmt.Sprintf("Error parsing connack reason code: %s", err))
 		return ErrMalformedStream
 	}
 
@@ -61,15 +58,15 @@ func (this *ConnAck) Unpack(rdata []byte) error {
 	if reason_code.IsValidForType(CONNACK) {
 		this.rcode = reason_code
 	} else {
-		logger.Error(fmt.Sprintf("Invalid connack reason code: 0x%02X", rcode))
+		slog.Error(fmt.Sprintf("Invalid connack reason code: 0x%02X", rcode))
 		return ErrMalformedStream
 	}
 
-	if this.GetVersion == MQTT50 {
+	if this.GetVersion() == MQTT50 {
 		// property
-		err = this.ReadProps(r io.Reader)
+		err = this.ReadProps(r)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Failed reading properties: %s", err))
+			slog.Error(fmt.Sprintf("Failed reading properties: %s", err))
 			return ErrMalformedStream
 		}
 	}
@@ -80,32 +77,32 @@ func (this *ConnAck) Unpack(rdata []byte) error {
 func (this *ConnAck) Pack() ([]byte, error) {
 	buff := bytes.NewBuffer([]byte{})
 	// connack flags
-	err = WriteByte(buff, this.flags)
+	err := WriteByte(buff, this.flags)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error encoding connack flags: %s", err))
+		slog.Error(fmt.Sprintf("Error encoding connack flags: %s", err))
 		return nil, err
 	}
 	// reason code
 	err = WriteByte(buff, this.rcode.Value())
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error encoding reason code: %s", err))
+		slog.Error(fmt.Sprintf("Error encoding reason code: %s", err))
 		return nil, err
 	}
 	// property
 	if this.GetVersion()==MQTT50 {
-		ppbytes := this.propset.PackProps(this.GetType())
+		ppbytes := this.PackProps()
 		// propertiy len
 		plen := len(ppbytes)
 		err = WriteUvarint(buff, uint32(plen))
 		if err != nil {
-			logger.Error(fmt.Sprintf("Error encoding property length: %s", err))
+			slog.Error(fmt.Sprintf("Error encoding property length: %s", err))
 			return nil, err
 		}
 		// property content
 		if plen>0 {
 			_, err = buff.Write(ppbytes)
 			if err != nil {
-				logger.Error(fmt.Sprintf("Error encoding property: %s", err))
+				slog.Error(fmt.Sprintf("Error encoding property: %s", err))
 				return nil, err
 			}
 		}

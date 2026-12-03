@@ -27,3 +27,9 @@ const (
 	maskDup    byte = 0x08
 	maskRetain byte = 0x01
 )
+
+const (
+    maskValid 		byte = 0x01
+    maskExisting	byte = 0x02
+    maskShared		byte = 0x04
+)

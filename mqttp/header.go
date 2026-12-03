@@ -1,7 +1,6 @@
 package mqttp
+
 import (
-	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -16,11 +15,23 @@ type Header struct {
 	dup        bool
 	qos        byte
 	retain     bool
-	
+	packet_size int
 //	remLen	   int32
 	propset      *PropertySet
 	willpropset  *PropertySet
 
+}
+
+func(h *Header) GetWillPropset() *PropertySet {
+	return h.willpropset
+}
+
+func(h *Header) GetPacketSize() int {
+	return h.packet_size
+}
+
+func(h *Header) SetPacketSize(psize int) {
+	h.packet_size = psize
 }
 
 // Type returns the Packet Type 
@@ -30,7 +41,7 @@ func (h *Header) GetType() PKType {
 
 // Set the Packet Type 
 func (h *Header) SetType(t PKType) {
-	h.pktype = t
+	h.ptype = t
 }
 
 // Type returns the Packet ID
@@ -54,7 +65,7 @@ func (h *Header) SetVersion(v byte) {
 }
 
 // Type returns the Packet Dup 
-func (h *Header) GetDup() bool {
+func (h *Header) IsDup() bool {
 	return h.dup
 }
 
@@ -64,17 +75,17 @@ func (h *Header) SetDup(b bool) {
 }
 
 // Type returns the Packet QoS 
-func (h *Header) GetQos() byte {
+func (h *Header) GetQoS() byte {
 	return h.qos
 }
 
 // Set the Packet QoS 
-func (h *Header) SetQos(q byte) {
+func (h *Header) SetQoS(q byte) {
 	h.qos = q
 }
 
 // Type returns the Packet Retain flag
-func (h *Header) GetRetain() bool {
+func (h *Header) IsRetain() bool {
 	return h.retain
 }
 
@@ -85,7 +96,7 @@ func (h *Header) SetRetain(b bool) {
 
 // Type returns the Packet fixed header flags byte
 func (h *Header) GetFixedHeaderFirstByte() byte {
-	return (h.ptype.ToByte()<<4 | boolToByte(h.dup)<<3 | h.qos<<1 | boolToByte(h.retain))
+	return (h.ptype.ToByte()<<4 | BoolToByte(h.dup)<<3 | h.qos<<1 | BoolToByte(h.retain))
 }
 
 // Parse the Packet fixed header flags byte
@@ -97,17 +108,22 @@ func (h *Header) ParseFlags(flags byte) {
 
 // Reset Properties
 func (h *Header) ResetProps() {
-	h.propset = &PropertySet{ props: make(PropertyMap) }
+	h.propset = &PropertySet{ PropMap:make(map[PropertyID]any), SubIDList:make([]MQTT_vuint32, 0, 3), UserPPList:make([]*StringPair, 0, 3) }
+}
+
+func (h *Header) SetProps(pps *PropertySet) {
+	h.propset = pps
 }
 
 // Reset Will Properties
 func (h *Header) ResetWillProps() {
-	h.willpropset = &PropertySet{ props: make(PropertyMap) }
+//	h.willpropset = &PropertySet{ props: make(PropertyMap) }
+	h.willpropset = &PropertySet{ PropMap: make(map[PropertyID]any), SubIDList: make([]MQTT_vuint32, 0, 3), UserPPList: make([]*StringPair, 0, 3) }
 }
 
 // Pack Props 
-func (h *Header) WriterProps(w io.Writer) error {
-	packBytes := h.propset.PackProps(h.ptype)
+func (h *Header) WriteProps(w io.Writer) error {
+	packBytes := h.PackProps()
 	if packBytes == nil {
 		return errors.New(fmt.Sprintf("There is no property (packet type: 0x%d)", h.ptype))
 	}
@@ -120,18 +136,17 @@ func (h *Header) WriterProps(w io.Writer) error {
 	}
 
 	// write property payload
-	_, err := w.Write(packBytes)
+	_, err = w.Write(packBytes)
 
 	return err
 }
 
 // Pack Will Props 
 func (h *Header) WriteWillProps(w io.Writer) error {
-	packBytes := h.willpropset.PackProps(h.ptype)
-	if package == nil {
+	packBytes := h.willpropset.PackProps(WILLPP)
+	if packBytes == nil {
 		return errors.New(fmt.Sprintf("There is no property (packet type: 0x%d)", h.ptype))
 	}
-
 	pplen := len(packBytes)
 	// write property lenght
 	err := WriteUvarint(w, uint32(pplen))
@@ -140,7 +155,7 @@ func (h *Header) WriteWillProps(w io.Writer) error {
 	}
 
 	// write property payload
-	_, err := w.Write(packBytes)
+	_, err = w.Write(packBytes)
 
 	return err
 
@@ -153,10 +168,14 @@ func (h *Header) ReadProps(r io.Reader) error {
 	return err
 }
 
+func (h *Header) PackProps() []byte {
+	return h.propset.PackProps(h.ptype)
+}
+
 // Unpack Will Props
 func (h *Header) ReadWillProps(r io.Reader) error {
 	h.ResetWillProps()
-	err := h.willpropset.UnpackProps(r, h.ptype) 
+	err := h.willpropset.UnpackProps(r, WILLPP) 
 	return err
 }
 
@@ -175,3 +194,27 @@ func (h *Header) SubOpsValid(ops byte) bool {
 	}
     return true
 }
+
+func (h *Header) GetProperty(id PropertyID) any {
+	return h.propset.GetProperty(id)
+}
+
+// Set property value
+func (h *Header) SetProperty(id PropertyID , val any) error {
+	return h.propset.SetProperty(h.ptype ,id, val)
+}
+
+// Delete property value
+func (h *Header) DeleteProperty(id PropertyID) {
+	h.propset.DeleteProperty(id)
+}
+
+func (h *Header) GetUserPropertyList() []*StringPair {
+	return h.propset.GetUserPropertyList()
+}
+
+func (h *Header)GetSubIdList() []MQTT_vuint32 {
+	return h.propset.GetSubIdList()
+}
+
+//var _ Packet = (*Header)(nil)

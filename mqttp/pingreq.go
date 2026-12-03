@@ -1,24 +1,15 @@
 package mqttp
 
-import (
-	"github.com/wonderivan/logger"
-	"encoding/binary"
-	"regexp"
-	"unicode/utf8"
-	"bytes"
-	"io"
-	"fmt"
-	"time"
-)
-
 type PingReq struct {
-	header
+	Header
 }
 
 var _ Packet = (*PingReq)(nil)
 
 func NewPingReq() *PingReq {
-	p := &PingReq{}
+	p := &PingReq{Header: Header{ptype:PINGREQ}}
+	p.ParseFlags(PINGREQ.DefaultFlags())
+	p.ResetProps()
 	return p
 }
 

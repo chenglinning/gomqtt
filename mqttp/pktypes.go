@@ -1,17 +1,30 @@
 package mqttp
 
+import (
+//	"regexp"
+	"unicode/utf8"
+)
+
+type Topic = string
+type TopicFilter = string
+type ClientID = string
+type ShareName = string
+
+type PacketID = uint16
+type TopicAlias = uint16
+
 type PKType byte
 
 const PRONAME string = "MQTT"
 const (
-	TBD		byte = 0
+	TBD 	byte = 0
 	MQTT311 byte = 4
 	MQTT50  byte = 5
 )
 const (
-	QoS0 byte = 0
-	QoS1 byte = 1
-	QoS2 byte = 2
+	QoS0 ReasonCode = 0
+	QoS1 ReasonCode = 1
+	QoS2 ReasonCode = 2
 )
 
 const (
@@ -31,26 +44,8 @@ const (
 	PINGRESP
 	DISCONNECT
 	AUTH
+	WILLPP
 )
-
-var (
-	// TopicFilterRegexp regular expression that all subscriptions must be validated
-	TopicFilterRegexp = regexp.MustCompile(`^(([^+#]*|\+)(/([^+#]*|\+))*(/#)?|#)$`)
-
-	// TopicPublishRegexp regular expression that all publish to topic must be validated
-	TopicPublishRegexp = regexp.MustCompile(`^[^#+]*$`)
-
-	// SharedTopicRegexp regular expression that all share subscription must be validated
-	SharedTopicRegexp = regexp.MustCompile(`^\$share/([^#+/]+)(/)(.+)$`)
-
-	// BasicUTFRegexp regular expression all MQTT strings must meet [MQTT-1.5.3]
-	BasicUTFRegexp = regexp.MustCompile("^[^\u0000-\u001F\u007F-\u009F]*$")
-)
-
-var dollarPrefix = []byte("$")
-var sharePrefix = []byte("$share")
-var topicSep = []byte("/")
-
 
 // PacketNames maps the constants for each of the MQTT packet types
 // to a string representation of their name.
@@ -71,6 +66,7 @@ var PacketNames = map[PKType]string{
 	13: "PINGRESP",
 	14: "DISCONNECT",
 	15: "AUTH",
+	16: "WILLPP",
 }
 
 
@@ -124,7 +120,8 @@ func IsValidTopic(s string) bool {
 	return utf8.ValidString(s) && BasicUTFRegexp.MatchString(s) && TopicPublishRegexp.MatchString(s)
 }
 
-type SubOptions byte
+/*
+type SubOps = byte
 
 // QoS quality of service
 func (s SubOps) QoS() byte {
@@ -132,7 +129,7 @@ func (s SubOps) QoS() byte {
 }
 
 // Raw just return byte
-func (s SubOps) Raw() byte {
+func (s SubOps) ToByte() byte {
 	return byte(s)
 }
 
@@ -151,3 +148,4 @@ func (s SubOps) RAP() bool {
 func (s SubOps) RetainHandling() byte {
 	return (byte(s) & maskSubscriptionRetainHandling) >> 4
 }
+*/

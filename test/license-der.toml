@@ -1,0 +1,37 @@
+#==============================================================
+# FreemqttPlus 许可证 
+#==============================================================
+
+[FreemqttPlus]
+# 本许可法律条文
+Statement1 = "该许可证是由 freemqtt.cn 签发"
+Statement2 = "用户应承诺不传递给任何第三方"
+Statement3 = "如发现传给第三方, freemqtt.cn 将依法追责"
+Statement4 = "对此文件的任何更改将导致 FreemqttPlus 集群失效"
+
+# 许可类型
+Type = "试用版"
+
+# 用户
+User = "Any用户"
+
+# 用户Email
+UserEmail = "username@freemqtt.cn"
+
+# 最大FreemqttPlust A类节点数
+MaxNodeNum = 5
+
+# 每个FreemqttPlus A类节点接受最大连接数
+MaxConnPerNode = 1000
+
+# 许可签发日期
+SignDate = "2026-11-21"
+
+# 许可截止日期
+EndDate = "3025-12-31"
+
+# 签发者
+SignBy = "freemqtt@163.com"
+
+# FreemqttPlus 签名
+Signature = "/sG6MF9zEhyX6Jk12MHPW21zYWVIDgp78VqdYctRhFT66pCPr6H7fOKZZhiA/GViEEDp11NzNvpAHjystrUQGCJSBu04fV5uW/SIK7+whD9GE+8ZJjfn1/0SFqciLw1C"

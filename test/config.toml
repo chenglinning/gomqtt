@@ -1,0 +1,46 @@
+# 通用配置
+[common]
+    # 用于生成客户端的 token 和 MQTT 客户端连接鉴权用的秘钥 
+    # 必须为64位十六进制字符串（二进制256位秘钥）
+    # 一定要注意保管，避免向外泄漏
+    secret = "F593BDE387F7530CF0F35CC2DB763F755AB770E779C0FD0C3AB018E7439E2A3D"
+    # 最大topic & topic filter 级别，默认 6
+    maximum_topic_level = 6
+    # 发布 FreeMQTT 统计信息间隔
+    pub_sys_stat_interval = 15 # in seconds
+
+    # HAProxy proxy protocol enable
+    proxy_protocol = false
+    tcp_port = 1883
+    ws_port = 1080
+
+#  MQTT 5.0 属性配置
+[properties]
+    session_expiry_interval = 7200 # in second
+    message_expiry_interval = 7200 # in second
+    receive_maximum = 1024
+    maximum_packet_size = 2097152 # 2*1024*1024 = 2M bytes
+    maximum_qos = 2
+    retain_available = true
+    topic_alias_maximum = 64
+    wildcard_subscription_available = true
+    subscription_identifiers_available = true
+    shared_subscription_available = true
+    server_keep_alive = 60 # in second
+    response_information = "Welcome to FreeMQTT Broker."
+
+# cluster A node list
+[anode]
+list = [ 
+    { nodeid='A1',  address='fmq-a1', tcp_port=1883, ws_port=1080 },
+    { nodeid='A2',  address='fmq-a2', tcp_port=1883, ws_port=1080 },
+    { nodeid='A3',  address='fmq-a3', tcp_port=1883, ws_port=1080 },
+#   { nodeid='A4',  address='fmq-a4', tcp_port=1883, ws_port=1080 },
+]
+
+# cluster B node list
+[bnode]
+list = [ 
+    { nodeid='B1',  address='fmq-b1', port=9200},
+    { nodeid='B2',  address='fmq-b2', port=9200},
+]

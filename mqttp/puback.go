@@ -1,25 +1,21 @@
 package mqttp
 
 import (
-	"github.com/wonderivan/logger"
-	"encoding/binary"
-	"regexp"
-	"unicode/utf8"
+	"log/slog"
 	"bytes"
-	"io"
 	"fmt"
-	"time"
 )
 
 type PubAck struct {
-	header
+	Header
 	rcode  ReasonCode
 }
 
 var _ Packet = (*PubAck)(nil)
 
-func NewPubAck() *PubAck {
-	p := &PubAck{}
+func NewPubAck(ver byte, pid PacketID, rcode ReasonCode) *PubAck {
+	p := &PubAck{Header:Header{version:ver, ptype:PUBACK, pid:pid}, rcode:rcode}
+	p.ParseFlags(PUBACK.DefaultFlags())
 	p.ResetProps()
 	return p
 }
@@ -29,54 +25,58 @@ func (this *PubAck) Unpack(rdata []byte) error {
 	// packet id
 	pid, err := ReadUint16(r)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error parsing packet ID: %s", err))
+		slog.Error(fmt.Sprintf("Error parsing packet ID: %s", err))
 		return CodeUnspecifiedError
 	}
 	if pid == 0 {
-		logger.Error(fmt.Sprintf("Invalid packet ID: %d", pid))
+		slog.Error(fmt.Sprintf("Invalid packet ID: %d", pid))
 		return CodeUnspecifiedError
 	}
 	this.SetPacketID(pid)
-
-	// reason code
-	rcode, err := ReadByte(r)
-	if err != nil {
-		logger.Error(fmt.Sprintf("Error parsing puback reason code: %s", err))
-		return ErrMalformedStream
+	remLen := len(rdata)
+	if remLen == 2 {
+		return nil
 	}
-	reason_code := ReasonCode(rcode)
-	if reason_code.IsValidForType(PUBACK) {
-		this.rcode = reason_code
-	} else {
-		logger.Error(fmt.Sprintf("Invalid puback reason code: 0x%02X", rcode))
-		return ErrMalformedStream
-	}
-
-	if this.GetVersion == MQTT50 {
-		// property
-		err = this.ReadProps(r io.Reader)
+	if this.GetVersion() == MQTT50 {
+		// reason code
+		rcode, err := ReadByte(r)
 		if err != nil {
-			logger.Error(fmt.Sprintf("Failed reading properties: %s", err))
+			slog.Error(fmt.Sprintf("Error parsing puback reason code:%v", err))
+			return ErrMalformedStream
+		}
+		reason_code := ReasonCode(rcode)
+		if reason_code.IsValidForType(PUBACK) {
+			this.rcode = reason_code
+		} else {
+			slog.Error(fmt.Sprintf("Invalid puback reason code: 0x%02X", rcode))
+			return ErrMalformedStream
+		}
+		// property
+		if remLen < 4{
+			return nil
+		}
+		err = this.ReadProps(r)
+		if err != nil {
+			slog.Error(fmt.Sprintf("Failed reading properties: %s", err))
 			return ErrMalformedStream
 		}
 	}
-
 	return nil
 }
 
 func (this *PubAck) Pack() ([]byte, error) {
 	buff := bytes.NewBuffer([]byte{})
 	// packet id
-	err = WriteUint16(buff, this.GetPacketID())
+	err := WriteUint16(buff, this.GetPacketID())
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error encoding packet id: %s", err))
+		slog.Error(fmt.Sprintf("Error encoding packet id: %s", err))
 		return nil, err
 	}
 
 	// reason code
 	err = WriteByte(buff, this.rcode.Value())
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error encoding reason code: %s", err))
+		slog.Error(fmt.Sprintf("Error encoding reason code: %s", err))
 		return nil, err
 	}
 	// property
@@ -86,14 +86,14 @@ func (this *PubAck) Pack() ([]byte, error) {
 		plen := len(ppbytes)
 		err = WriteUvarint(buff, uint32(plen))
 		if err != nil {
-			logger.Error(fmt.Sprintf("Error encoding property length: %s", err))
+			slog.Error(fmt.Sprintf("Error encoding property length: %s", err))
 			return nil, err
 		}
 		// property content
 		if plen>0 {
 			_, err = buff.Write(ppbytes)
 			if err != nil {
-				logger.Error(fmt.Sprintf("Error encoding property: %s", err))
+				slog.Error(fmt.Sprintf("Error encoding property: %s", err))
 				return nil, err
 			}
 		}

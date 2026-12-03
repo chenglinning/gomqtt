@@ -50,10 +50,10 @@ const ( // /////////////////////////////////////////////////////   |    \    |
 	CodeMaximumConnectTime                 ReasonCode = 0xA0 //         \    |
 	CodeSubscriptionIDNotSupported         ReasonCode = 0xA1 //         \    |
 	CodeWildcardSubscriptionsNotSupported  ReasonCode = 0xA2 //         \ <--|
+	CodeDisconnectWithWillMessage		   ReasonCode = 0x04
 )
 
 var packetTypeCodeMap = map[PKType]map[ReasonCode] bool {
-{
 	CONNACK: {
 		CodeSuccess:                            true,
 		CodeRefusedUnacceptableProtocolVersion: true,
@@ -179,7 +179,7 @@ var packetTypeCodeMap = map[PKType]map[ReasonCode] bool {
 }
 
 var codeDescMap = map[ReasonCode]string{
-	CodeSuccess:                            "Operation success",
+	CodeSuccess:                            "Success",
 	CodeRefusedUnacceptableProtocolVersion: "The Server does not support the level of the MQTT protocol requested by the Client",
 	CodeRefusedIdentifierRejected:          "The Client identifier is not allowed",
 	CodeRefusedServerUnavailable:           "Server refused connection",
@@ -270,6 +270,6 @@ func (c ReasonCode) Error() string {
 
 
 // Desc return code description
-func (c ReasonCode) Desc() string {
+func (c ReasonCode) String() string {
 	return c.Error()
 }

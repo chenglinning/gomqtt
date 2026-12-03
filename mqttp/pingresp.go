@@ -1,31 +1,22 @@
 package mqttp
 
-import (
-	"github.com/wonderivan/logger"
-	"encoding/binary"
-	"regexp"
-	"unicode/utf8"
-	"bytes"
-	"io"
-	"fmt"
-	"time"
-)
-
 type PingResp struct {
-	header
+	Header
 }
 
 var _ Packet = (*PingResp)(nil)
 
-func NewPingReq() *PingResp {
-	p := &PingResp{}
+func NewPingResp() *PingResp {
+	p := &PingResp{Header: Header{ptype:PINGRESP}}
+	p.ParseFlags(PINGRESP.DefaultFlags())
+	p.ResetProps()
 	return p
 }
 
-func (this *PingReq) Unpack(rdata []byte) error {
+func (this *PingResp) Unpack(rdata []byte) error {
 	return nil
 }
 
-func (this *PingReq) Pack() ([]byte, error) {
+func (this *PingResp) Pack() ([]byte, error) {
 	return []byte{}, nil
 }
