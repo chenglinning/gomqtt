@@ -4,6 +4,7 @@ import (
    "fmt"
 	"time"
 	"uuid"
+    "sync"
     "log/slog"
 	"gomqtt/mqttp"
 	"gomqtt/xnode"
@@ -21,6 +22,7 @@ type MemDB struct {
     license *licenses.License
     conn_num int
     start_at int64
+    mu sync.RWMutex
 }
 
 var FreeMQTTDB *MemDB 
@@ -70,11 +72,12 @@ func init(){
         start_at: time.Now().Unix(),
     }
 //  logger.NodeID = FreeMQTTDB.nodeid
-
     init_allow_message()
 }
 
 func (db *MemDB) GetApp(appid AppID) *MQTTApp {
+    db.mu.Lock()
+    defer db.mu.Unlock()
 	if v, ok := db.apps[appid]; ok {
 		return v
 	}
@@ -98,6 +101,8 @@ func (db *MemDB) GetApp(appid AppID) *MQTTApp {
 }
 
 func (db *MemDB) ContainsApp(appid AppID) bool {
+    db.mu.RLock()
+    defer db.mu.RUnlock()
 	_, ok := db.apps[appid]
     return ok
 }

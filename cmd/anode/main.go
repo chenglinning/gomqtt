@@ -19,7 +19,6 @@ func main() {
 
 	slog.Info("FreeMQTT Broker starting...")
 	
-	 // 同时启动两个服务
 	go startTCPServer(":1883", &wg)
 	go startWSServer(":8083", &wg)
 

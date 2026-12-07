@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"fmt"
+	"log/slog"
 	"io"
 	"io/ioutil"
 	"unicode/utf8"
@@ -162,6 +164,7 @@ func ReadUTF8String(r io.Reader) (string, error) {
 	}
 
 	if !utf8.Valid(buff) || !BasicUTFRegexp.Match(buff) {
+		slog.Debug(fmt.Sprintf("invalid utf8 buff: %v", buff))
 		return string(""), errors.New("Invalid UTF8 encode")
 	}
 	return string(buff), nil

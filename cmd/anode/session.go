@@ -132,10 +132,9 @@ type Session struct {
  //	closeChan chan struct{}  // 关闭信号
  //	closeOnce *ResettableOnce
 	closeOnce *sync.Once
-
+	
 	wg sync.WaitGroup // 等待读写 goroutine 退出
     mu sync.Mutex // muxex lock
-
 }
 
 var ErrConnClosed = errors.New("connection closed")
@@ -282,10 +281,10 @@ func (s *Session) get_outgoing_inflight_message(pid mqttp.PacketID) *FlyingMsg {
 	return s.outgoing_inflight[pid]
 }
 
-func (s *Session) delivery2(p *mqttp.Publish, subitem *mqttp.SubItem) bool {
+func (s *Session) delivery2(p *mqttp.Publish, subitem *mqttp.SubItem, initiatorID mqttp.ClientID) bool {
 	slog.Debug(fmt.Sprintf("RAP:%v NL:%v Options:%02X", subitem.RAP(), subitem.NL(), subitem.Options))
 	if s.protocol_version == mqttp.MQTT50 && subitem.NL() {
-		fromid := p.GetFromId()
+	    fromid := p.GetFromId()
 		if fromid == s.clientid {
 			return false
 		}
@@ -294,6 +293,15 @@ func (s *Session) delivery2(p *mqttp.Publish, subitem *mqttp.SubItem) bool {
 			return false
 		}
 	}
+
+	slog.Debug(fmt.Sprintf("initiatorID:%s s.clientid:%s", initiatorID, s.clientid))
+	if initiatorID != s.clientid {
+		slog.Debug(fmt.Sprintf("s.mu.Lock ----"))
+  		s.mu.Lock()
+  		defer s.mu.Unlock()
+		slog.Debug(fmt.Sprintf("s.mu.Lock ++++"))
+	}
+
 	p.UpdateExpiredInterval()
     // set version within s.SnedPacket(p)
 	slog.Debug(fmt.Sprintf("RAP:%v NL:%v Options:%02X", subitem.RAP(), subitem.NL(), subitem.Options))
@@ -326,7 +334,7 @@ func (s *Session) delivery2(p *mqttp.Publish, subitem *mqttp.SubItem) bool {
 	if qos == 0 { // QOS0
 		if s.state == CONNECTED {
     		s.SendPacket(p)
-			s.app.sent_message_count += 1
+			s.app.IncSentMsgCount(false)
 			slog.Debug(fmt.Sprintf("S PUBLISH %s (d%d q%d r%d m%d v%d) app:%s cid:%s", topic, dup, qos, retain, pid, s.protocol_version, s.appid, s.clientid))
 			return true
 		} else {
@@ -340,7 +348,7 @@ func (s *Session) delivery2(p *mqttp.Publish, subitem *mqttp.SubItem) bool {
 	if s.state == CONNECTED {
 		if s.send_quota > 0 {
 			s.send_quota -= 1
-            s.app.sent_message_count += 1
+            s.app.IncSentMsgCount(false)
     		s.SendPacket(p)
 			slog.Debug(fmt.Sprintf("S PUBLISH %s (d%d q%d r%d m%d v%d) app:%s cid:%s", topic, dup, qos, retain, pid, s.protocol_version, s.appid, s.clientid))
 		} else {
@@ -371,7 +379,7 @@ func (s *Session) resume() bool {
 					fly.NextPKType = mqttp.PUBREC
 				}
 				s.SendPacket(p)
-				s.app.sent_message_count += 1
+				s.app.IncSentMsgCount(false)
 				slog.Debug(fmt.Sprintf("S PUBLISH %s (d%d q%d r%d m%d v%d) app:%s cid:%s", topic, dup, qos, retain, pid, s.protocol_version, s.appid, s.clientid))
 			}
 		} 
@@ -458,15 +466,18 @@ func (s *Session) SendPacket(p mqttp.Packet) error {
 func (s *Session) Close() {
 	s.closeOnce.Do(func() {
 		slog.Debug("closeOnce.Do")
-		close(s.activity)
 		close(s.done)
 		close(s.sendChan)
-	//	_ = s.conn.Close()
+	//	close(s.activity)
+		_ = s.conn.Close()
 		s.delivery_will_message()
-		if !(s.state == INITIATED || s.state == CONNECTING) {
+		slog.Debug(fmt.Sprintf("s.state:%d", s.state))
+		if (s.state > CONNECTING) {
 			s.notify_status(OFFLINE,"closed")
 		} 
-	//	s.state = CLOSED
+		if s.state < DISCONNECTED_BY_CLIENT {
+			s.state = CLOSED
+		}
 	})
 }
 
@@ -526,7 +537,7 @@ func (s *Session) ReadLoop() {
 		s.last_timestamp = time.Now().Unix()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				s.state = CLOSED
+			//	s.state = CLOSED
 				slog.Error(fmt.Sprintf("connection closed by %s", s.remote_addr))
 			} else {
 				slog.Error(fmt.Sprintf("read error from %s: %v", s.remote_addr, err))
@@ -619,13 +630,13 @@ func (s *Session) send_connack(ack_flags byte, rcode mqttp.ReasonCode) {
 			p.SetProperty(mqttp.Response_Information, CONF.Properties.ResponseInformation)	
 		}
 	}
-	
-	s.SendPacket(p)
-	s.state = CONNECTED
-	go s.KeepAliveLoop()
 
-    slog.Info(fmt.Sprintf("S CONNACK Reason:%s  aid(%s) cid(%s) peer(%s)", rcode.String(), s.appid, s.clientid, s.remote_addr))
+	s.SendPacket(p)
+	
 	if rcode == mqttp.CodeSuccess {
+		s.state = CONNECTED
+		go s.KeepAliveLoop()
+		slog.Info(fmt.Sprintf("S CONNACK Reason:%s  aid(%s) cid(%s) peer(%s)", rcode.String(), s.appid, s.clientid, s.remote_addr))
 		s.notify_status(ONLINE, "connect")
 	}
 }
@@ -673,13 +684,13 @@ func (s *Session) notify_status(status int, reason string) {
 	p.SetQoS(1)
 	p.SetProperty(mqttp.Message_Expiry_Interval, CONF.Properties.MessageExpiryInterval)
 	p.SetPayload(json_data)
-	s.app.Dispatch(p)
+	s.app.Dispatch(p, s.clientid)
 
 	p2 := mqttp.NewPublish(mqttp.MQTT50)
 	p2.SetTopic(brodcast_topic)
 	p2.SetQoS(1)
 	p2.SetPayload([]byte{})
-	s.app.BroadcastUpstream(p2)
+	s.app.BroadcastUpstream(p2, s.clientid)
 }
 
 func (s *Session) send_puback(pid mqttp.PacketID, rcode mqttp.ReasonCode) {
@@ -725,6 +736,8 @@ func (s *Session) send_unsuback(pid mqttp.PacketID, rcodes []mqttp.ReasonCode) {
 }
 
 func (s *Session) handle_connect(p *mqttp.Connect) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_ = s.conn.SetReadDeadline(time.Time{})
 	if s.state != INITIATED {
 		slog.Error(fmt.Sprintf("error state: %d: %s", s.state, s.remote_addr))
@@ -780,14 +793,6 @@ func (s *Session) handle_connect(p *mqttp.Connect) {
 		s.request_response_information = v.(mqttp.MQTT_uint8) == 0x01
 	}
 	
-	/*
-	v = p.GetProperty(mqttp.Session_Expiry_Interval)
-	if v== nil {
-		s.sei = 0	
-	} else {
-		s.sei = v.(mqttp.MQTT_uint32)
-	}
-	*/
 	keep_alive := int(p.KeepAlive())
 	if keep_alive > 0 {
 		s.keep_alive = keep_alive
@@ -810,7 +815,7 @@ func (s *Session) handle_connect(p *mqttp.Connect) {
 		return 
 	}
 
-	present := s.app.SessionPresent(s.clientid)
+	present := s.app.SessionPresent(s.clientid, true)
 	slog.Info(fmt.Sprintf("present(%d) clean_start(%d) aid(%s) cid(%s) peer (%s)", mqttp.BoolToByte(present), mqttp.BoolToByte(p.IsClean()), s.appid, s.clientid, s.remote_addr))
 
 	if p.IsClean() {
@@ -819,7 +824,7 @@ func (s *Session) handle_connect(p *mqttp.Connect) {
         s.app.ClearSessionFromOtherNode(s.clientid)
 		s.send_connack(0x00, mqttp.CodeSuccess)
 	} else if present {
-		old_s := s.app.GetSession(s.clientid)
+		old_s := s.app.GetSession(s.clientid, true)
 		s.new = false
 		s.subdb = old_s.subdb
 		s.curr_pid = old_s.curr_pid
@@ -832,7 +837,7 @@ func (s *Session) handle_connect(p *mqttp.Connect) {
             slog.Info(fmt.Sprintf("KICKOUT aid(%s) cid(%s) peer(%s)", old_s.appid, old_s.clientid, old_s.remote_addr))
 		}
 		bapp := FreeMQTTDB.GetApp(BridgeAppID)
-		if len(bapp.ssdb) > 0 {
+		if bapp.SessionCount(true) > 0 {
 			s.app.CheckSessionFromOtherNode(s.clientid)
 		} else {
 			s.send_connack(0x01, mqttp.CodeSuccess)
@@ -841,7 +846,7 @@ func (s *Session) handle_connect(p *mqttp.Connect) {
 	} else {
 		s.app.AddSession(s)
 		bapp := FreeMQTTDB.GetApp(BridgeAppID)
-		if len(bapp.ssdb) > 0 {
+		if bapp.SessionCount(true) > 0 {
 			s.app.CheckSessionFromOtherNode(s.clientid)
 		} else {
 			s.send_connack(0x00, mqttp.CodeSuccess)
@@ -850,6 +855,8 @@ func (s *Session) handle_connect(p *mqttp.Connect) {
 }
 
 func (s *Session) handle_publish(p *mqttp.Publish) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	qos := p.GetQoS()
 	pid := p.GetPacketID()
 	topic := p.GetTopic()
@@ -906,22 +913,24 @@ func (s *Session) handle_publish(p *mqttp.Publish) {
 		}
 		s.send_pubrec(pid, rcode)
 	}
-	s.app.received_message_count += 1
+	s.app.IncReceivedMsgCount(true)
 	p.SetFromId(s.clientid)
 	payload := p.GetPayload()
 	if retain == 1 {
 		if len(payload) > 0 {
 			s.app.StoreRetainMsg(p)
-			s.app.Dispatch(p)
+			s.app.Dispatch(p, s.clientid)
 		} else {
 			s.app.RemoveRetainMsg(p)
 		}
 	} else {
-		s.app.Dispatch(p)
+		s.app.Dispatch(p, s.clientid)
 	}
 }
 
 func (s *Session) handle_puback(p *mqttp.PubAck) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	pid := p.GetPacketID()
 	slog.Debug(fmt.Sprintf("R PUBACK (m%d v%d) aid(%s) cid(%s) peer(%s)", pid, s.protocol_version, s.appid, s.clientid, s.remote_addr))
 	if s.verify_outgoing_inflight_message(pid, mqttp.PUBACK) {
@@ -934,6 +943,8 @@ func (s *Session) handle_puback(p *mqttp.PubAck) {
 }
 
 func (s *Session) handle_pubrec(p *mqttp.PubRec) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	pid := p.GetPacketID()
 	slog.Debug(fmt.Sprintf("R PUBREC (m%d v%d) aid(%s) cid(%s) peer(%s)", pid, s.protocol_version, s.appid, s.clientid, s.remote_addr))
 	if s.verify_outgoing_inflight_message(pid, mqttp.PUBREC) {
@@ -946,6 +957,8 @@ func (s *Session) handle_pubrec(p *mqttp.PubRec) {
 }
 
 func (s *Session) handle_pubrel(p *mqttp.PubRel) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	pid := p.GetPacketID()
 	slog.Debug(fmt.Sprintf("R PUBREL (m%d v%d) aid(%s) cid(%s) peer(%s)", pid, s.protocol_version, s.appid, s.clientid, s.remote_addr))
 	if s.verify_incoming_inflight_message(pid, mqttp.PUBREL) {
@@ -960,6 +973,8 @@ func (s *Session) handle_pubrel(p *mqttp.PubRel) {
 }
 
 func (s *Session) handle_pubcomp(p *mqttp.PubComp) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	pid := p.GetPacketID()
 	slog.Debug(fmt.Sprintf("R PUBCOMP (m%d v%d) aid(%s) cid(%s) peer(%s)", pid, s.protocol_version, s.appid, s.clientid, s.remote_addr))
 	if s.verify_outgoing_inflight_message(pid, mqttp.PUBCOMP) {
@@ -978,6 +993,8 @@ func (s *Session) handle_pingreq(p *mqttp.PingReq) {
 }
 
 func (s *Session) handle_subscribe(p *mqttp.Subscribe) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	rcodes := make([]mqttp.ReasonCode, 0)
 	pid := p.GetPacketID()
 	slog.Debug(fmt.Sprintf("R SUBSCRIBE (m%d v%d) aid(%s) cid(%s) peer(%s)", pid, s.protocol_version, s.appid, s.clientid, s.remote_addr))
@@ -1003,6 +1020,8 @@ func (s *Session) handle_subscribe(p *mqttp.Subscribe) {
 }
 
 func (s *Session) handle_unsubscribe(p *mqttp.UnSubscribe) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	rcodes := make([]mqttp.ReasonCode, 0)
 	pid := p.GetPacketID()
 	slog.Debug(fmt.Sprintf("R UNSUBSCRIBE (m%d v%d) aid(%s) cid(%s) peer(%s)", pid, s.protocol_version, s.appid, s.clientid, s.remote_addr))
@@ -1026,6 +1045,8 @@ func (s *Session) handle_unsubscribe(p *mqttp.UnSubscribe) {
 }
 
 func (s *Session) handle_disconnect(p *mqttp.Disconnect) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	//	defer s.Close()
 	if s.protocol_version == mqttp.MQTT311 {
 		slog.Debug(fmt.Sprintf("R DISCONNECT aid(%s) cid(%s) ver(%d) peer(%s)", s.appid, s.clientid, s.protocol_version, s.remote_addr))
@@ -1044,13 +1065,6 @@ func (s *Session) handle_disconnect(p *mqttp.Disconnect) {
 
 	slog.Debug(fmt.Sprintf("R DISCONNECT Reason(%s) aid(%s) cid(%s) ver(%d) peer(%s)", s.disconnect_rcode.Error(), s.appid, s.clientid, s.protocol_version, s.remote_addr))
 
-//	if (s.state != CONNECTED) || (sei0 == 0 && sei > 0) {
-	if (s.state != CONNECTED) {
-		s.send_disconnect(mqttp.CodeProtocolError)
-		slog.Error(fmt.Sprintf("Error state(%d) aid(%s) cid(%s) peer(%s)" , s.state, s.appid, s.clientid, s.remote_addr))
-		return
-	}
-
 	s.state = DISCONNECTED_BY_CLIENT
 	if s.disconnect_rcode == mqttp.CodeDisconnectWithWillMessage {
 		s.delivery_will_message()
@@ -1058,12 +1072,18 @@ func (s *Session) handle_disconnect(p *mqttp.Disconnect) {
 }
 
 func (s *Session) delivery_will_message() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if s.will_flag() == false {
 		return
 	}
+	slog.Debug(fmt.Sprintf("Will message s.state(%d) rcode(%02x) reason(%s)", s.state, byte(s.disconnect_rcode), s.disconnect_rcode.Error()))
+
 	if s.state == DISCONNECTED_BY_CLIENT && s.disconnect_rcode == mqttp.CodeSuccess {
 		return
 	}
+
 	p := mqttp.NewPublish(s.protocol_version)
 	p.SetTopic(s.will_topic)
 	p.SetQoS(s.will_qos())
@@ -1081,10 +1101,12 @@ func (s *Session) delivery_will_message() {
 	expire_internal := p.ExpiredInterval()
 	p.SetExpiredAt(time.Now().Unix()+int64(expire_internal))
 	slog.Debug(fmt.Sprintf("will message topic:%s qos:%d  aid(%s) cid(%s) peer(%s)", s.will_topic, s.will_qos(), s.appid, s.clientid, s.remote_addr))
-	s.app.Dispatch(p)
+	s.app.Dispatch(p, s.clientid)
 }
 
 func (s *Session) context_packle() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	sctx := &SessionCtx{
 		Subdb: s.subdb,
 		Incoming: make(map[mqttp.PacketID]PickleFlyingMsg, len(s.incoming_inflight)),

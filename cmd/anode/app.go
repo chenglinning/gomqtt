@@ -2,6 +2,7 @@ package main
 import (
     "fmt"
 	"io"
+    "sync"
 	"time"
 	"uuid"
 	"bytes"
@@ -51,6 +52,7 @@ type MQTTApp struct {
     normal_sub_count int
     share_sub_count int
     retain_message_count int
+
     inflight_out_count int
     inflight_in_count int
 
@@ -72,14 +74,72 @@ type MQTTApp struct {
     // wait to delivery share sub messages
     share2messages map[uuid.UUID]*mqttp.Publish
 
+    // read & writer lock
+    mu sync.RWMutex
 }
 
-func (app *MQTTApp) SessionPresent(clientid mqttp.ClientID) bool {
+func (app *MQTTApp) IncReceivedMsgCount(needlock bool) {
+    if needlock {
+        app.mu.Lock()
+        defer app.mu.Unlock()
+    }
+    app.received_message_count += 1
+}
+
+func (app *MQTTApp) IncSentMsgCount(needlock bool) {
+    if needlock {
+        app.mu.Lock()
+        defer app.mu.Unlock()
+    }
+    app.sent_message_count += 1
+}
+
+func (app *MQTTApp) IncShareSubCount(needlock bool) {
+    if needlock {
+        app.mu.Lock()
+        defer app.mu.Unlock()
+    }
+    app.share_sub_count += 1
+}
+
+func (app *MQTTApp) IncNormalSubCount(needlock bool) {
+    if needlock {
+        app.mu.Lock()
+        defer app.mu.Unlock()
+    }
+    app.normal_sub_count += 1
+}
+
+func (app *MQTTApp) IncRetainMsgCount(needlock bool) {
+    if needlock {
+        app.mu.Lock()
+        defer app.mu.Unlock()
+    }
+    app.retain_message_count += 1
+}
+
+func (app *MQTTApp) SessionPresent(clientid mqttp.ClientID, needlock bool) bool {
+    if needlock {
+        app.mu.RLock()
+        defer app.mu.RUnlock()
+    }
 	_, ok := app.ssdb[clientid]
 	return ok
 }
 
-func (app *MQTTApp) GetSession(clientid mqttp.ClientID) *Session {
+func (app *MQTTApp) SessionCount(needlock bool) int {
+    if needlock {
+        app.mu.RLock()
+        defer app.mu.RUnlock()
+    }
+	return len(app.ssdb)
+}
+
+func (app *MQTTApp) GetSession(clientid mqttp.ClientID, needlock bool) *Session {
+    if needlock {
+        app.mu.RLock()
+        defer app.mu.RUnlock()
+    }
 	v, ok := app.ssdb[clientid]
     if ok {
         return v
@@ -88,6 +148,8 @@ func (app *MQTTApp) GetSession(clientid mqttp.ClientID) *Session {
 }
 
 func (app *MQTTApp) AddSession(s *Session) {
+    app.mu.Lock()
+    defer app.mu.Unlock()      
 	if v, ok := app.ssdb[s.clientid]; ok{
         v.Clear()
         delete(app.ssdb, s.clientid)
@@ -96,6 +158,8 @@ func (app *MQTTApp) AddSession(s *Session) {
     return 
 }
 func (app *MQTTApp) RemoveSession(clientid mqttp.ClientID) {
+    app.mu.Lock()
+    defer app.mu.Unlock()        
     if v, ok := app.ssdb[clientid]; ok {
         for tf, _ := range v.subdb {
             app.RemoveSub(tf, clientid)
@@ -109,7 +173,9 @@ func (app *MQTTApp) AddSub(item *mqttp.SubItem, clientid mqttp.ClientID) {
     var share_group map[mqttp.TopicFilter]Set[mqttp.ClientID]
     var cset Set[mqttp.ClientID]
     tf := item.TF()
-    s := app.GetSession(clientid)
+    app.mu.Lock()
+    defer app.mu.Unlock()      
+    s := app.GetSession(clientid, false)
     s.subdb[tf] = item
     if item.GetShared() {
         elist := strings.Split(tf, "/")
@@ -149,7 +215,9 @@ func (app *MQTTApp) AddSub(item *mqttp.SubItem, clientid mqttp.ClientID) {
 }
 
 func (app *MQTTApp) RemoveSub(tf mqttp.TopicFilter, clientid mqttp.ClientID) {
-    s := app.GetSession(clientid)
+    app.mu.Lock()
+    defer app.mu.Unlock()      
+    s := app.GetSession(clientid, false)
     if s == nil {
         slog.Error(fmt.Sprintf("Invalid clienid(%s) aid(%s)", clientid,app.appid))
         return
@@ -171,7 +239,7 @@ func (app *MQTTApp) RemoveSub(tf mqttp.TopicFilter, clientid mqttp.ClientID) {
     }
 }
 
-func (app *MQTTApp) Dispatch(p *mqttp.Publish) {
+func (app *MQTTApp) Dispatch(p *mqttp.Publish, initiatorID mqttp.ClientID) {
     var appid, snodeid, clientid, upstreamid, ssubopt, ssubid string
     var ok bool
     slog.Debug(fmt.Sprintf("Dispatch aid(%s)", app.appid))
@@ -210,7 +278,7 @@ func (app *MQTTApp) Dispatch(p *mqttp.Publish) {
                 owner_app.RestoreSessionLocal(clientid, p)
             case xnode.CHECK_SESSION_COMPLETE:
                 owner_app.RestoreSessionLocal(clientid, p)
-                session := owner_app.GetSession(clientid)
+                session := owner_app.GetSession(clientid, true)
                 if session.state == CONNECTING {
                     flags := byte(0x01)
                     if session.new {
@@ -221,7 +289,7 @@ func (app *MQTTApp) Dispatch(p *mqttp.Publish) {
                     slog.Error(fmt.Sprintf("Invalid session state: %02X", session.state))
                 }
             case xnode.ROUTE_MESSAGE:
-                app.DispatchDownstream(p)
+                app.DispatchDownstream(p, initiatorID)
             case xnode.FETCH_RETAIN_MESSAGE:
                 owner_app.RetainMessageEcho(snodeid, clientid, p)
             case xnode.RETAIN_MESSAGE_ECHO:
@@ -238,9 +306,9 @@ func (app *MQTTApp) Dispatch(p *mqttp.Publish) {
                 subitem := &mqttp.SubItem{Options:options, Subid:subid}
                 owner_app.DeliveryRetainMessage(p, subitem, clientid)
             case xnode.FETCH_SHARE_MESSAGE:
-                app.FetchShareMessage(p, appid, upstreamid)
+                app.FetchShareMessage(p, appid, upstreamid, initiatorID)
             case xnode.DELIVERY_SHARE_MESSAGE:
-                owner_app.DeliveryShareMessage(p)
+                owner_app.DeliveryShareMessage(p, initiatorID)
             case xnode.FETCH_APPREF:
                 app.FetchAppRefEcho(upstreamid)
             case xnode.FETCH_METRICS:
@@ -257,30 +325,32 @@ func (app *MQTTApp) Dispatch(p *mqttp.Publish) {
     } else {
         bnode_app := FreeMQTTDB.GetApp(BridgeAppID)
         // delivery local
-        app.DispatchLocal(p)
+        app.DispatchLocal(p, initiatorID)
         if len(bnode_app.ssdb) == 0 && CONF.Properties.SharedSubscriptionAvailable {
-            app.DispatchShareSubLocal(p)
+            app.DispatchShareSubLocal(p, initiatorID)
         } else {
             // delivery to upstream
-            app.DeliveryUpstream(p)
+            app.DeliveryUpstream(p, initiatorID)
         }
     }
 }
 
-func (app *MQTTApp) DispatchLocal(p *mqttp.Publish) {
+func (app *MQTTApp) DispatchLocal(p *mqttp.Publish, initiatorID mqttp.ClientID) {
     var s *Session
+    app.mu.RLock()
+    defer app.mu.RUnlock()      
     topic := p.GetTopic()
     tflist := mqttp.GetTFListBacktrack(topic)
     // for not shared subscription
     for i, tf := range tflist {
         if cset, ok := app.subdb[tf]; ok {
             for clientid, _ := range cset {
-                s = app.GetSession(clientid)
+                s = app.GetSession(clientid, false)
                 if s != nil && s.state == CONNECTED {
                     if subitem, ok := s.subdb[tf]; ok {
                         slog.Debug(fmt.Sprintf("dispatch: tf(%s) index(%d) cid(%s)", tf, i, clientid))
                         cloned := clone.Clone(p).(*mqttp.Publish)
-                        s.delivery2(cloned, subitem)
+                        s.delivery2(cloned, subitem, initiatorID)
                     }
                 }
             }
@@ -326,7 +396,7 @@ func (app *MQTTApp) StripOff(p *mqttp.Publish) *mqttp.Publish {
 func (app *MQTTApp) DeliveryRetainMessage(p *mqttp.Publish, subitem *mqttp.SubItem, clientid mqttp.ClientID) {
     slog.Debug(fmt.Sprintf("delivery retain message to appid:%s clientid:%s", app.appid, clientid))
     dw_p := app.StripOff(p)
-    s := app.GetSession(clientid)
+    s := app.GetSession(clientid, true)
     if dw_p == nil {
         slog.Error("Invalid publish packet")
         return 
@@ -335,10 +405,14 @@ func (app *MQTTApp) DeliveryRetainMessage(p *mqttp.Publish, subitem *mqttp.SubIt
         slog.Error(fmt.Sprintf("Invalid cid(%s)", clientid))
         return
     }
-    s.delivery2(dw_p, subitem)
+    s.delivery2(dw_p, subitem, clientid)
 }
 
-func (app *MQTTApp) RandomUpstreamID() mqttp.ClientID {
+func (app *MQTTApp) RandomUpstreamID(needlock bool) mqttp.ClientID {
+    if needlock {
+        app.mu.RLock()
+        defer app.mu.RUnlock()      
+    }
     if len(app.ssdb) == 0 {
         return ""
     }
@@ -350,7 +424,11 @@ func (app *MQTTApp) RandomUpstreamID() mqttp.ClientID {
     return keys[i]
 }
 
-func (app *MQTTApp) ShareRandomClientID(sn string, tf string) mqttp.ClientID {
+func (app *MQTTApp) ShareRandomClientID(sn string, tf string, needlock bool) mqttp.ClientID {
+    if needlock {
+        app.mu.RLock()
+        defer app.mu.RUnlock()      
+    }
     if tf2clients, ok := app.sharedb[sn]; ok {
         if cset, ok := tf2clients[tf]; ok {
             if len(cset) == 0 {
@@ -367,16 +445,16 @@ func (app *MQTTApp) ShareRandomClientID(sn string, tf string) mqttp.ClientID {
     return ""
 }
 
-func (app *MQTTApp) DeliveryUpstream(p *mqttp.Publish) {
+func (app *MQTTApp) DeliveryUpstream(p *mqttp.Publish, initiatorID mqttp.ClientID) {
     nodeid := FreeMQTTDB.nodeid
     bapp := FreeMQTTDB.GetApp(BridgeAppID)
     topic := p.GetTopic()
     slog.Debug(fmt.Sprintf("delivery_upstream topic(%s) to nodeid(%s) version(%d)", topic, nodeid, p.GetVersion()))
-    upstreamid := bapp.RandomUpstreamID()
+    upstreamid := bapp.RandomUpstreamID(true)
     if len(upstreamid) == 0 {
         return
     }
-    s := bapp.GetSession(upstreamid)
+    s := bapp.GetSession(upstreamid,true)
     //p.SetVersion(mqttp.MQTT50)
     up := mqttp.NewPublish(mqttp.MQTT50)
     subitem := mqttp.NewSubItem(0x01)
@@ -391,16 +469,18 @@ func (app *MQTTApp) DeliveryUpstream(p *mqttp.Publish) {
         correlation_data := uuid[:]
         up.SetProperty(mqttp.Correlation_Data, correlation_data)
     }
-    s.delivery2(up, subitem)
-    slog.Debug(fmt.Sprintf("delivery to: %s", upstreamid))
+    s.delivery2(up, subitem, initiatorID)
+    slog.Debug(fmt.Sprintf("delivery to: %s initiator: %s", upstreamid, initiatorID))
 }
 
-func (app *MQTTApp) BroadcastUpstream(p *mqttp.Publish) {
+func (app *MQTTApp) BroadcastUpstream(p *mqttp.Publish, initiatorID mqttp.ClientID) {
     nodeid := FreeMQTTDB.nodeid
     bapp := FreeMQTTDB.GetApp(BridgeAppID)
     topic := p.GetTopic()
     slog.Debug(fmt.Sprintf("broadcast_upstream topic(%s) to nodeid(%s) ver(%d)", topic, nodeid, p.GetVersion()))
-    if len(bapp.ssdb) == 0 {
+    bapp.mu.RLock()
+    defer bapp.mu.RUnlock()
+    if bapp.SessionCount(false) == 0 {
         slog.Debug(fmt.Sprintf("no B-Node"))
         return
     }
@@ -411,16 +491,19 @@ func (app *MQTTApp) BroadcastUpstream(p *mqttp.Publish) {
         up.SetQoS(0x01)
        	up.SetExpiredAt(time.Now().Unix() + 60)
         up.SetProperty(mqttp.User_Property, mqttp.NewStringPair("appid", app.appid))
-        s.delivery2(up, subitem)
+        s.delivery2(up, subitem, initiatorID)
         slog.Debug(fmt.Sprintf("broadcast to: %s", k))
     }
 }
 
-func (app *MQTTApp) FetchShareMessage(p *mqttp.Publish, appid AppID, upstreamid mqttp.ClientID) {
+func (app *MQTTApp) FetchShareMessage(p *mqttp.Publish, appid AppID, upstreamid mqttp.ClientID, initiatorID mqttp.ClientID) {
     slog.Debug(fmt.Sprintf("enter fetch_share_message aid(%s) upstreamid(%s)", app.appid, upstreamid))
     correlation_data := p.GetProperty(mqttp.Correlation_Data).([]byte)
     uuid_key := uuid.UUID([16]byte(correlation_data))
     owner_app := FreeMQTTDB.GetApp(appid)
+    owner_app.mu.RLock()
+  //defer owner_app.mu.RUnlock()
+  // 
     if p2, ok := owner_app.share2messages[uuid_key]; ok {
         topic := p2.GetTopic()
         if topic[0]=='/' {
@@ -430,8 +513,8 @@ func (app *MQTTApp) FetchShareMessage(p *mqttp.Publish, appid AppID, upstreamid 
         shareTF2client := make(map[mqttp.TopicFilter]mqttp.ClientID, len(tflist))
         for sharename := range owner_app.sharedb {
             for _, tf := range tflist {
-                clientid := owner_app.ShareRandomClientID(sharename, tf)
-                if s := owner_app.GetSession(clientid); s != nil && s.state==CONNECTED {
+                clientid := owner_app.ShareRandomClientID(sharename, tf, false)
+                if s := owner_app.GetSession(clientid, false); s != nil && s.state==CONNECTED {
                     full_tf := "$share/" + sharename + "/" + tf
                     shareTF2client[full_tf] = clientid
                 }
@@ -446,30 +529,34 @@ func (app *MQTTApp) FetchShareMessage(p *mqttp.Publish, appid AppID, upstreamid 
         up.SetExpiredAt(time.Now().Unix() + 60)
         up.SetProperty(mqttp.User_Property, mqttp.NewStringPair("appid", app.appid))
         up.SetProperty(mqttp.Correlation_Data, correlation_data)
-        up_session := app.GetSession(upstreamid)
-        up_session.delivery2(up, subitem)
+        owner_app.mu.RUnlock()
+        up_session := app.GetSession(upstreamid, true)
+        up_session.delivery2(up, subitem, initiatorID)
         slog.Debug(fmt.Sprintf("fetch share message echo to: %s", upstreamid))
     } else {
         slog.Error("invalid correlation_data")
+        owner_app.mu.RUnlock()
         return
     }
 }
 
-func (app *MQTTApp) DispatchShareSubLocal(p *mqttp.Publish) {
+func (app *MQTTApp) DispatchShareSubLocal(p *mqttp.Publish, initiatorID mqttp.ClientID) {
     topic := p.GetTopic()
     if topic[0] == '/' {
         topic = topic[1:]
     }
     tflist := mqttp.GetTFListBacktrack(topic)
+    app.mu.RLock()
+    defer app.mu.RUnlock()
     for _, tf := range tflist {
         for sharename := range app.sharedb {
-            clientid := app.ShareRandomClientID(sharename, tf)
-            if s := app.GetSession(clientid); s != nil && s.state==CONNECTED {
+            clientid := app.ShareRandomClientID(sharename, tf, false)
+            if s := app.GetSession(clientid, false); s != nil && s.state==CONNECTED {
                 full_tf := "$share/" + sharename + "/" + tf
                 if subitem, ok := s.subdb[full_tf]; ok {
                     slog.Debug(fmt.Sprintf("shared dispatch tf(%s) cid(%s)", full_tf, clientid))
                     cloned := clone.Clone(p).(*mqttp.Publish)
-                    s.delivery2(cloned, subitem)
+                    s.delivery2(cloned, subitem, initiatorID)
                 } else {
                     slog.Error(fmt.Sprintf("no subscription tf(%s) for cid(%s)", full_tf, clientid))
                 }
@@ -478,7 +565,9 @@ func (app *MQTTApp) DispatchShareSubLocal(p *mqttp.Publish) {
     }
 }
 
-func (app *MQTTApp) DeliveryShareMessage(p *mqttp.Publish) {
+func (app *MQTTApp) DeliveryShareMessage(p *mqttp.Publish, initiatorID mqttp.ClientID) {
+    app.mu.Lock()
+    defer app.mu.Unlock()
     slog.Debug(fmt.Sprintf("enter delivery_share_message aid(%s)", app.appid))
     correlation_data := p.GetProperty(mqttp.Correlation_Data).([]byte)
     uuid_key := uuid.UUID([16]byte(correlation_data))
@@ -486,11 +575,11 @@ func (app *MQTTApp) DeliveryShareMessage(p *mqttp.Publish) {
         shareTF2client := make(map[mqttp.TopicFilter]mqttp.ClientID)
         if err := mqttp.CodecDecode(p.GetPayload(), &shareTF2client); err != nil {
             for tf, clientid := range shareTF2client {
-                if s := app.GetSession(clientid); s != nil {
+                if s := app.GetSession(clientid, false); s != nil {
                     if subitem, ok := s.subdb[tf]; ok {
                         slog.Debug(fmt.Sprintf("tf(%s), suboption(%02x) cid(%s)", tf, subitem.Options, clientid))
                         cloned := clone.Clone(dwp).(*mqttp.Publish)
-                        s.delivery2(cloned, subitem)
+                        s.delivery2(cloned, subitem, initiatorID)
                     }
                 }
             }
@@ -503,7 +592,7 @@ func (app *MQTTApp) DeliveryShareMessage(p *mqttp.Publish) {
     }
 }
 
-func (app *MQTTApp) DispatchDownstream(p *mqttp.Publish) {
+func (app *MQTTApp) DispatchDownstream(p *mqttp.Publish, initiatorID mqttp.ClientID) {
     slog.Debug(fmt.Sprintf("dispatch downstream topic(%s) aid(%s)", p.GetTopic(), app.appid))
     correlation_data := p.GetProperty(mqttp.Correlation_Data).([]byte)
     uuid_key := uuid.UUID([16]byte(correlation_data))
@@ -516,12 +605,14 @@ func (app *MQTTApp) DispatchDownstream(p *mqttp.Publish) {
             owner_app.share2messages[uuid_key] = dwp
             slog.Debug(fmt.Sprintf("uuid_key:%", uuid_key))
         }
-        owner_app.DispatchLocal(dwp)
+        owner_app.DispatchLocal(dwp, initiatorID)
     }
 }
 
 func (app *MQTTApp) DispatchRetainMessage(p *mqttp.Subscribe, clientid mqttp.ClientID) {
-    session := app.GetSession(clientid)
+    app.mu.Lock()
+    defer app.mu.Unlock()
+    session := app.GetSession(clientid, false)
     if session == nil {
         return
     }
@@ -531,7 +622,7 @@ func (app *MQTTApp) DispatchRetainMessage(p *mqttp.Subscribe, clientid mqttp.Cli
             continue
         }
         if item.GetExist() && item.RH()==1 {
-            slog.Debug(fmt.Sprintf("exist(%b) RH(%d)", item.GetExist(), item.RH()))
+            slog.Debug(fmt.Sprintf("exist(%v) RH(%d)", item.GetExist(), item.RH()))
             continue
         }
         if tset, ok := app.tf_retain_topics[item.TF()]; ok {
@@ -543,7 +634,7 @@ func (app *MQTTApp) DispatchRetainMessage(p *mqttp.Subscribe, clientid mqttp.Cli
                         slog.Debug(fmt.Sprintf("topic(%s) q(%d) expired", topic, msg.GetQoS()))
                     } else {
                         cloned := clone.Clone(msg).(*mqttp.Publish)
-                        session.delivery2(cloned, item)
+                        session.delivery2(cloned, item, clientid)
 
                     }
                 }
@@ -553,6 +644,8 @@ func (app *MQTTApp) DispatchRetainMessage(p *mqttp.Subscribe, clientid mqttp.Cli
 }
 
 func (app *MQTTApp) StoreRetainMsg(p *mqttp.Publish) {
+    app.mu.Lock()
+    defer app.mu.Unlock()
     topic := p.GetTopic()
     app.retain_msg[topic] = p
     tflist := mqttp.GetTFListBacktrack(topic)
@@ -568,6 +661,8 @@ func (app *MQTTApp) StoreRetainMsg(p *mqttp.Publish) {
 }
 
 func (app *MQTTApp) RemoveRetainMsg(p *mqttp.Publish) {
+    app.mu.Lock()
+    defer app.mu.Unlock()
     topic := p.GetTopic()
     delete(app.retain_msg, topic)
     tflist := mqttp.GetTFListBacktrack(topic)
@@ -578,7 +673,7 @@ func (app *MQTTApp) RemoveRetainMsg(p *mqttp.Publish) {
     }
 }
 
-func (app *MQTTApp) PublishSystemInfo() {
+func (app *MQTTApp) PublishSystemInfo(initiatorID mqttp.ClientID) {
     nodeid := FreeMQTTDB.nodeid
     metrics := Metrics{
         NodeID: nodeid,
@@ -602,7 +697,7 @@ func (app *MQTTApp) PublishSystemInfo() {
     p.SetQoS(0)
     p.SetPayload(payload)
    	p.SetExpiredAt(time.Now().Unix() + int64(CONF.Properties.MessageExpiryInterval))
-    app.Dispatch(p)
+    app.Dispatch(p, initiatorID)
 }
 
 // async def clear_session_of_other_node(self, clientid: ClientID)
@@ -611,11 +706,13 @@ func (app *MQTTApp) ClearSessionFromOtherNode(clientid mqttp.ClientID) {
         return
     }
     bapp := FreeMQTTDB.GetApp(BridgeAppID)
+    bapp.mu.RLock()
+    defer bapp.mu.RUnlock()
     if len(bapp.ssdb) == 0 {
         return
     }
-    upstreamid := bapp.RandomUpstreamID()
-    session := bapp.GetSession(upstreamid)
+    upstreamid := bapp.RandomUpstreamID(false)
+    session := bapp.GetSession(upstreamid, false)
     p := mqttp.NewPublish(mqttp.MQTT50)
     p.SetTopic(xnode.CLEAR_SESSION)
     p.SetQoS(1)
@@ -624,7 +721,7 @@ func (app *MQTTApp) ClearSessionFromOtherNode(clientid mqttp.ClientID) {
     p.SetProperty(mqttp.User_Property, mqttp.NewStringPair("appid", app.appid))
     p.SetProperty(mqttp.User_Property, mqttp.NewStringPair("clientid", clientid))
     subitem := mqttp.NewSubItem(0x01)
-    session.delivery2(p, subitem)
+    session.delivery2(p, subitem, clientid)
     slog.Debug(fmt.Sprintf("issue clear session to upstream(%s)", upstreamid))
 }
 
@@ -634,11 +731,13 @@ func (app *MQTTApp) CheckSessionFromOtherNode(clientid mqttp.ClientID) {
         return
     }
     bapp := FreeMQTTDB.GetApp(BridgeAppID)
+    bapp.mu.RLock()
+    defer bapp.mu.RUnlock()
     if len(bapp.ssdb) == 0 {
         return
     }
-    upstreamid := bapp.RandomUpstreamID()
-    session := bapp.GetSession(upstreamid)
+    upstreamid := bapp.RandomUpstreamID(false)
+    session := bapp.GetSession(upstreamid, false)
     p := mqttp.NewPublish(mqttp.MQTT50)
     p.SetTopic(xnode.CHECK_SESSION)
     p.SetQoS(1)
@@ -647,7 +746,7 @@ func (app *MQTTApp) CheckSessionFromOtherNode(clientid mqttp.ClientID) {
     p.SetProperty(mqttp.User_Property, mqttp.NewStringPair("appid", app.appid))
     p.SetProperty(mqttp.User_Property, mqttp.NewStringPair("clientid", clientid))
     subitem := mqttp.NewSubItem(0x01)
-    session.delivery2(p, subitem)
+    session.delivery2(p, subitem, clientid)
     slog.Debug(fmt.Sprintf("issue check session to upstream(%s)", upstreamid))
 }
 
@@ -661,8 +760,9 @@ func (app *MQTTApp) CheckSessionPresentLocal(snodeid NodeID, clientid mqttp.Clie
     p.SetProperty(mqttp.User_Property, mqttp.NewStringPair("appid", app.appid))
     p.SetProperty(mqttp.User_Property, mqttp.NewStringPair("dnodeid", snodeid))
     p.SetProperty(mqttp.User_Property, mqttp.NewStringPair("clientid", clientid))
-    if app.SessionPresent(clientid) {
-        s := app.GetSession(clientid)
+    app.mu.RLock()
+    if app.SessionPresent(clientid, false) {
+        s := app.GetSession(clientid, false)
         p.SetProperty(mqttp.User_Property, mqttp.NewStringPair("present", "1"))
         ctx := s.context_packle()
         p.SetPayload(ctx)
@@ -670,16 +770,17 @@ func (app *MQTTApp) CheckSessionPresentLocal(snodeid NodeID, clientid mqttp.Clie
     } else {
         p.SetPayload([]byte{})
     } 
+    app.mu.RUnlock()
     
     bapp := FreeMQTTDB.GetApp(BridgeAppID)
-    session := bapp.GetSession(upstreamid)
+    session := bapp.GetSession(upstreamid, true)
     subitem := mqttp.NewSubItem(0x01)
-    session.delivery2(p, subitem)
+    session.delivery2(p, subitem, clientid)
     slog.Debug(fmt.Sprintf("check session echo to upstream(%s)", upstreamid))
 }
 
 func (app *MQTTApp) RestoreSessionLocal(clientid mqttp.ClientID, p *mqttp.Publish) {
-    s := app.GetSession(clientid)
+    s := app.GetSession(clientid, true)
     if s == nil {
         return
     }
@@ -715,7 +816,7 @@ func (app *MQTTApp) RestoreSessionLocal(clientid mqttp.ClientID, p *mqttp.Publis
 }
 
 func (app *MQTTApp) KickOut(clientid mqttp.ClientID) {
-    s := app.GetSession(clientid)
+    s := app.GetSession(clientid, true)
     if s == nil {
         return
     }
@@ -732,11 +833,15 @@ func (app *MQTTApp) FetchRetainMessageFromOtherNodes(p *mqttp.Subscribe, clienti
         return
     }
     bapp := FreeMQTTDB.GetApp(BridgeAppID)
+    bapp.mu.RLock()
+    defer bapp.mu.RUnlock()
     if len(bapp.ssdb) == 0 {
         return
     }
-    upstreamid := bapp.RandomUpstreamID()
-    s := bapp.GetSession(upstreamid)
+
+    upstreamid := bapp.RandomUpstreamID(false)
+    s := bapp.GetSession(upstreamid, false)
+
     subitems_pickle := mqttp.CodecEncode(p.SubItemList)
     p2 := mqttp.NewPublish(mqttp.MQTT50)
     p2.SetTopic(xnode.FETCH_RETAIN_MESSAGE)
@@ -746,7 +851,7 @@ func (app *MQTTApp) FetchRetainMessageFromOtherNodes(p *mqttp.Subscribe, clienti
     p2.SetProperty(mqttp.User_Property, mqttp.NewStringPair("appid", app.appid))
     p2.SetProperty(mqttp.User_Property, mqttp.NewStringPair("clientid", clientid))
     subitem := mqttp.NewSubItem(0x01)
-    s.delivery2(p2, subitem)
+    s.delivery2(p2, subitem, clientid)
     slog.Debug(fmt.Sprintf("fetch reatain messages cmd be deliveried to upstreamid(%s)", upstreamid))
 }
 
@@ -761,8 +866,11 @@ func (app *MQTTApp) RetainMessageEcho(snodeid NodeID, clientid mqttp.ClientID, p
         return
     }
 
-    upstreamid := bapp.RandomUpstreamID()
-    s := bapp.GetSession(upstreamid)
+    upstreamid := bapp.RandomUpstreamID(true)
+    s := bapp.GetSession(upstreamid, true)
+
+    app.mu.Lock()
+    defer app.mu.Unlock()
 
     for _, item := range subitem_list {
         if item.GetShared() || item.RH()==2 || item.GetValid()==false {
@@ -796,7 +904,7 @@ func (app *MQTTApp) RetainMessageEcho(snodeid NodeID, clientid mqttp.ClientID, p
                         echo_p.SetProperty(mqttp.User_Property, mqttp.NewStringPair("subid", strconv.Itoa(int(item.GetSubID()))))
                     }
                     subitem := mqttp.NewSubItem(0x01)
-                    s.delivery2(echo_p, subitem)
+                    s.delivery2(echo_p, subitem, clientid)
                 }
             }
         }
@@ -822,8 +930,8 @@ func (app *MQTTApp) FetchAppRefEcho(upstreamid mqttp.ClientID) {
     echo_p.SetPayload(payload)
    	echo_p.SetExpiredAt(time.Now().Unix() + 120)
     subitem := mqttp.NewSubItem(0x01)
-    s := app.GetSession(upstreamid)
-    s.delivery2(echo_p, subitem)
+    s := app.GetSession(upstreamid, true)
+    s.delivery2(echo_p, subitem, upstreamid)
 }
 
 func (app *MQTTApp) FetchMetricsEcho(upstreamid mqttp.ClientID, correlation_data []byte) {
@@ -861,6 +969,6 @@ func (app *MQTTApp) FetchMetricsEcho(upstreamid mqttp.ClientID, correlation_data
    	echo_p.SetExpiredAt(time.Now().Unix() + 120)
     echo_p.SetProperty(mqttp.Correlation_Data, correlation_data)
     subitem := mqttp.NewSubItem(0x01)
-    s := app.GetSession(upstreamid)
-    s.delivery2(echo_p, subitem)
+    s := app.GetSession(upstreamid, true)
+    s.delivery2(echo_p, subitem, upstreamid)
 }
